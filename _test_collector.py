@@ -13,6 +13,7 @@ from __future__ import annotations
 import os
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
@@ -22,6 +23,7 @@ os.environ.setdefault("SUPABASE_URL", "https://example.supabase.co")
 os.environ.setdefault("SUPABASE_SERVICE_ROLE_KEY", "test-key")
 
 import collector  # noqa: E402
+import summarizer  # noqa: E402
 
 
 class NormalizeUrlTests(unittest.TestCase):
@@ -115,6 +117,11 @@ class HelperTests(unittest.TestCase):
         xml = ET.fromstring("<item></item>")
         self.assertIsNone(collector.child_text(xml, "title"))
 
+    def test_child_texts_reads_all_and_skips_empty(self):
+        xml = ET.fromstring("<item><category>a</category><category></category><category>b</category></item>")
+        self.assertEqual(collector.child_texts(xml, "category"), ["a", "b"])
+        self.assertEqual(collector.child_texts(xml, "title"), [])
+
 
 RSS_SAMPLE = (
     '<?xml version="1.0" encoding="utf-8"?>\n'
@@ -125,6 +132,9 @@ RSS_SAMPLE = (
     "    <description>Текст &lt;b&gt;с разметкой&lt;/b&gt; "
     '&lt;img src="https://habr.com/pic/1.jpg"&gt;</description>\n'
     "    <pubDate>Fri, 14 Nov 2026 10:00:00 +0000</pubDate>\n"
+    '    <dc:creator xmlns:dc="http://purl.org/dc/elements/1.1/">krox</dc:creator>\n'
+    "    <category>Python</category>\n"
+    "    <category>Машинное обучение</category>\n"
     "</item>\n"
     "<item>\n"
     "    <title>Без ссылки и даты</title>\n"
@@ -144,6 +154,8 @@ class ParseFeedTests(unittest.TestCase):
         self.assertEqual(first["image_url"], "https://habr.com/pic/1.jpg")
         self.assertEqual(first["published_at"], "2026-11-14T10:00:00+00:00")
         self.assertEqual(first["description"], "Текст с разметкой")
+        self.assertEqual(first["author_alias"], "krox")
+        self.assertEqual(first["hubs"], ["Python", "Машинное обучение"])
 
     def test_missing_fields_become_empty_or_none(self):
         entries = collector.parse_feed(RSS_SAMPLE.encode("utf-8"))
@@ -151,6 +163,8 @@ class ParseFeedTests(unittest.TestCase):
         self.assertEqual(second["material_url"], "")
         self.assertIsNone(second["published_at"])
         self.assertIsNone(second["image_url"])
+        self.assertIsNone(second["author_alias"])
+        self.assertEqual(second["hubs"], [])
 
 
 class LoadEnvTests(unittest.TestCase):
@@ -172,6 +186,120 @@ class LoadEnvTests(unittest.TestCase):
             finally:
                 os.environ.pop("TEST_COLLECTOR_A", None)
                 os.environ.pop("TEST_COLLECTOR_B", None)
+
+
+class KindFromUrlTests(unittest.TestCase):
+    def test_kinds(self):
+        self.assertEqual(summarizer.kind_from_url("https://habr.com/ru/users/krox/"), "author")
+        self.assertEqual(summarizer.kind_from_url("https://habr.com/ru/hubs/rust/"), "hub")
+        self.assertEqual(summarizer.kind_from_url("https://habr.com/ru/companies/beget/"), "company")
+        self.assertEqual(summarizer.kind_from_url("https://habr.com/ru/articles/1"), "unknown")
+        self.assertEqual(summarizer.kind_from_url(""), "unknown")
+
+    def test_alias_from_url(self):
+        self.assertEqual(summarizer.alias_from_url("https://habr.com/ru/users/krox/"), "krox")
+        self.assertEqual(summarizer.alias_from_url("https://habr.com/ru/companies/beget/"), "beget")
+        self.assertEqual(summarizer.alias_from_url("https://habr.com/ru/hubs/rust/"), "rust")
+        self.assertEqual(summarizer.alias_from_url(""), "")
+
+
+SUBS_SAMPLE = [
+    {"id": 1, "url": "https://habr.com/ru/users/krox/", "title": "krox"},
+    {"id": 2, "url": "https://habr.com/ru/hubs/python/", "title": "Python"},
+    {"id": 3, "url": "https://habr.com/ru/companies/beget/", "title": "Блог компании Beget"},
+]
+
+
+class MatchSubscriptionsTests(unittest.TestCase):
+    def test_author_matches_by_alias(self):
+        event = {"hubs": ["Rust"], "author_alias": "krox"}
+        self.assertEqual(
+            [s["id"] for s in summarizer.match_subscriptions(event, SUBS_SAMPLE)],
+            [1],
+        )
+
+    def test_hub_matches_by_title_case_insensitive(self):
+        event = {"hubs": ["python"], "author_alias": "someone-else"}
+        self.assertEqual(
+            [s["id"] for s in summarizer.match_subscriptions(event, SUBS_SAMPLE)],
+            [2],
+        )
+
+    def test_company_matches_category_without_prefix(self):
+        event = {"hubs": ["Beget"], "author_alias": "denis-19"}
+        self.assertEqual(
+            [s["id"] for s in summarizer.match_subscriptions(event, SUBS_SAMPLE)],
+            [3],
+        )
+
+    def test_company_matches_title_with_prefix(self):
+        event = {"hubs": ["Блог компании Beget"], "author_alias": "x"}
+        self.assertEqual(
+            [s["id"] for s in summarizer.match_subscriptions(event, SUBS_SAMPLE)],
+            [3],
+        )
+
+    def test_article_can_match_several_subscriptions(self):
+        event = {"hubs": ["Python"], "author_alias": "krox"}
+        self.assertEqual(
+            [s["id"] for s in summarizer.match_subscriptions(event, SUBS_SAMPLE)],
+            [1, 2],
+        )
+
+    def test_hub_matches_ignoring_punctuation(self):
+        subs = [{"id": 9, "url": "https://habr.com/ru/hubs/nodejs/", "title": "Node.JS"}]
+        event = {"hubs": ["nodejs"], "author_alias": "x"}
+        self.assertEqual([s["id"] for s in summarizer.match_subscriptions(event, subs)], [9])
+
+    def test_hub_matches_by_slug_when_title_differs(self):
+        subs = [{"id": 11, "url": "https://habr.com/ru/hubs/html5/", "title": "HTML"}]
+        event = {"hubs": ["html5"], "author_alias": "x"}
+        self.assertEqual([s["id"] for s in summarizer.match_subscriptions(event, subs)], [11])
+
+    def test_company_matches_by_slug_against_category(self):
+        subs = [{"id": 10, "url": "https://habr.com/ru/companies/ruvds/", "title": "RUVDS.com"}]
+        event = {"hubs": ["RUVDS"], "author_alias": "x"}
+        self.assertEqual([s["id"] for s in summarizer.match_subscriptions(event, subs)], [10])
+
+    def test_no_match(self):
+        event = {"hubs": ["Дизайн"], "author_alias": "other"}
+        self.assertEqual(summarizer.match_subscriptions(event, SUBS_SAMPLE), [])
+
+    def test_missing_event_fields(self):
+        self.assertEqual(summarizer.match_subscriptions({}, SUBS_SAMPLE), [])
+
+
+class BuildSummaryTextTests(unittest.TestCase):
+    SINCE = datetime(2026, 11, 14, 17, 0, tzinfo=timezone.utc)
+    UNTIL = datetime(2026, 11, 15, 17, 0, tzinfo=timezone.utc)
+
+    def test_empty_period(self):
+        text = summarizer.build_summary_text([], self.SINCE, self.UNTIL)
+        self.assertIn("Новых статей по подпискам: 0", text)
+        self.assertIn("Новых статей по подпискам нет.", text)
+        self.assertIn("14.11.2026 17:00 UTC", text)
+
+    def test_contains_title_url_author_and_labels(self):
+        event = {
+            "title": "Статья про Python",
+            "material_url": "https://habr.com/ru/articles/111",
+            "author_alias": "krox",
+            "hubs": ["Python", "Машинное обучение"],
+        }
+        subs = [SUBS_SAMPLE[0], SUBS_SAMPLE[1]]
+        text = summarizer.build_summary_text([(event, subs)], self.SINCE, self.UNTIL)
+        self.assertIn("Новых статей по подпискам: 1", text)
+        self.assertIn("Статья про Python", text)
+        self.assertIn("https://habr.com/ru/articles/111", text)
+        self.assertIn("автор: @krox", text)
+        self.assertIn("хабы: Python, Машинное обучение", text)
+        self.assertIn("по подпискам: krox, Python", text)
+
+    def test_title_falls_back_to_url(self):
+        event = {"title": "", "material_url": "https://habr.com/ru/articles/222", "author_alias": None, "hubs": []}
+        text = summarizer.build_summary_text([(event, [SUBS_SAMPLE[2]])], self.SINCE, self.UNTIL)
+        self.assertIn("https://habr.com/ru/articles/222", text)
+        self.assertIn("по подпискам: Блог компании Beget", text)
 
 
 if __name__ == "__main__":

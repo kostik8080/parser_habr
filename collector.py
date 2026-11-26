@@ -123,6 +123,20 @@ def supabase_patch(table: str, row_id: int, fields: dict) -> None:
         resp.read()
 
 
+def supabase_insert(table: str, rows: list[dict]) -> list[dict]:
+    """Вставка новых строк (без upsert). Используется, например, для summaries."""
+    url = f"{SUPABASE_URL}/rest/v1/{table}"
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(rows).encode("utf-8"),
+        headers={**PG_REST_HEADERS, "Prefer": "return=representation"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
+        data = resp.read()
+    return json.loads(data.decode("utf-8")) if data else []
+
+
 def supabase_upsert_events(table: str, rows: list[dict]) -> int:
     """Upsert записей событий по material_url.
 
@@ -222,6 +236,17 @@ def child_text(item: ET.Element, name: str) -> str | None:
     return None
 
 
+def child_texts(item: ET.Element, name: str) -> list[str]:
+    """Все непустые значения одноимённых дочерних тегов (например, category)."""
+    values = []
+    for child in item:
+        if local(child.tag) == name and child.text:
+            text = child.text.strip()
+            if text:
+                values.append(text)
+    return values
+
+
 def parse_pubdate(raw: str | None) -> str | None:
     """Дата публикации материала. Может отсутствовать — тогда None."""
     if not raw:
@@ -249,6 +274,8 @@ def parse_feed(xml_bytes: bytes) -> list[dict]:
                 "image_url": extract_image(description_html),
                 "published_at": parse_pubdate(child_text(item, "pubDate")),
                 "description": strip_html(description_html),
+                "author_alias": child_text(item, "creator"),
+                "hubs": child_texts(item, "category"),
             }
         )
     return entries
@@ -299,6 +326,8 @@ def collect_source(source: dict) -> tuple[int, int, bool]:
                 "title": e["title"],
                 "description": e["description"],
                 "image_url": e["image_url"],
+                "author_alias": e["author_alias"],
+                "hubs": e["hubs"],
             }
         )
 
