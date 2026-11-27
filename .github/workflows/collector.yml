@@ -1,0 +1,32 @@
+# Сборщик RSS Хабра — каждый час.
+# Секреты приходят переменными окружения из настроек репозитория
+# (Settings -> Secrets and variables -> Actions), локальный .env не нужен:
+# скрипты читают окружение тем же кодом, что и .env.
+name: Сборщик
+
+on:
+  schedule:
+    - cron: "0 * * * *" # каждый час, UTC
+  workflow_dispatch: # кнопка «Run workflow» на странице Actions
+
+permissions:
+  contents: read
+
+concurrency:
+  group: collector
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Сбор событий из RSS
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+        run: python collector.py

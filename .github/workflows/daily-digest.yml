@@ -1,0 +1,39 @@
+# Ежедневная сводка: суммаризатор + доставка в Telegram.
+# 05:10 UTC = 08:10 Москвы. Десять минут запаса — к этому моменту
+# завершается часовой запуск сборщика (cron "0 * * * *"), и сводка
+# забирает самые свежие события.
+name: Ежедневная сводка
+
+on:
+  schedule:
+    - cron: "10 5 * * *"
+  workflow_dispatch: # кнопка «Run workflow» на странице Actions
+
+permissions:
+  contents: read
+
+concurrency:
+  group: daily-digest
+  cancel-in-progress: false
+
+jobs:
+  digest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Сводка за 24 часа
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+        run: python summarizer.py 24
+      - name: Доставка в Telegram
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python notifier.py

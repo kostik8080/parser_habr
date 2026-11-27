@@ -1,4 +1,5 @@
-"""Юнит-тесты сборщика: нормализация URL, разбор HTML/RSS, даты, .env.
+"""Юнит-тесты сборщика и доставки: нормализация URL, разбор HTML/RSS, даты,
+.env, деление текста сводки на части (notifier).
 
 Запуск:
     python _test_collector.py
@@ -24,6 +25,7 @@ os.environ.setdefault("SUPABASE_SERVICE_ROLE_KEY", "test-key")
 
 import collector  # noqa: E402
 import summarizer  # noqa: E402
+import notifier  # noqa: E402
 
 
 class NormalizeUrlTests(unittest.TestCase):
@@ -300,6 +302,42 @@ class BuildSummaryTextTests(unittest.TestCase):
         text = summarizer.build_summary_text([(event, [SUBS_SAMPLE[2]])], self.SINCE, self.UNTIL)
         self.assertIn("https://habr.com/ru/articles/222", text)
         self.assertIn("по подпискам: Блог компании Beget", text)
+
+
+class SplitTextTests(unittest.TestCase):
+    def test_short_text_single_part(self):
+        self.assertEqual(notifier.split_text("короткий текст"), ["короткий текст"])
+
+    def test_empty_returns_no_parts(self):
+        self.assertEqual(notifier.split_text(""), [])
+
+    def test_packs_lines_under_limit(self):
+        lines = ["a" * 5, "b" * 5, "c" * 5]
+        parts = notifier.split_text("\n".join(lines), limit=12)
+        self.assertTrue(all(len(p) <= 12 for p in parts))
+        # без сверхдлинных строк текст собирается обратно без потерь
+        self.assertEqual("\n".join(parts), "\n".join(lines))
+
+    def test_hard_splits_oversized_line(self):
+        parts = notifier.split_text("x" * 25, limit=10)
+        self.assertEqual(parts, ["x" * 10, "x" * 10, "x" * 5])
+
+    def test_exact_limit_not_split(self):
+        self.assertEqual(notifier.split_text("a" * 10, limit=10), ["a" * 10])
+
+
+class NotifierEnvTests(unittest.TestCase):
+    def test_main_fails_without_telegram_env(self):
+        # без TELEGRAM_* доставка отказывается сразу, до любых обращений к сети
+        token_backup = os.environ.pop("TELEGRAM_BOT_TOKEN", None)
+        chat_backup = os.environ.pop("TELEGRAM_CHAT_ID", None)
+        try:
+            self.assertEqual(notifier.main(), 1)
+        finally:
+            if token_backup is not None:
+                os.environ["TELEGRAM_BOT_TOKEN"] = token_backup
+            if chat_backup is not None:
+                os.environ["TELEGRAM_CHAT_ID"] = chat_backup
 
 
 if __name__ == "__main__":
