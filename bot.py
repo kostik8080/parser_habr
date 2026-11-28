@@ -1,7 +1,10 @@
 """Интерактивное меню Telegram-бота: категории подписок, выбор статьи.
 
 Запуск:
-    python bot.py
+    python bot.py          # разовый прогон: разобрать накопленные апдейты и выйти
+                          # (так бот работает в GitHub Actions — bot.yml, каждые 5 минут)
+    python bot.py --loop   # непрерывный режим: бот живёт и откликается мгновенно,
+                          # останавливается Ctrl+C (для локального запуска)
 
 Опрашивает getUpdates (смещение хранится в таблице bot_state) и обрабатывает
 команды /start, /menu и нажатия инлайн-кнопок:
@@ -22,6 +25,7 @@ TELEGRAM_CHAT_ID боту не нужен — он отвечает в тот ч
 
 from __future__ import annotations
 
+import argparse
 import html
 import json
 import os
@@ -44,8 +48,14 @@ BUTTON_TITLE_LIMIT = 24  # длина подписи кнопки статьи
 DESCRIPTION_LIMIT = 700  # длина описания статьи в сообщении
 PAUSE_SEC = 1.0  # пауза между сообщениями, чтобы не упереться в лимит
 
+# Непрерывный режим (--loop): длинный опрос Telegram держит соединение
+# LONG_POLL_SEC секунд. HTTP-таймаут должен быть длиннее — иначе urllib
+# разорвёт соединение раньше, чем Telegram ответит.
+LONG_POLL_SEC = 25
+LONG_POLL_HTTP_TIMEOUT = LONG_POLL_SEC + 10
 
-def tg(token: str, method: str, payload: dict) -> dict | list:
+
+def tg(token: str, method: str, payload: dict, timeout: float | None = None) -> dict | list:
     """Вызов метода Bot API. Возвращает result из ответа."""
     url = f"{TELEGRAM_API_BASE}/bot{token}/{method}"
     req = urllib.request.Request(
@@ -54,7 +64,7 @@ def tg(token: str, method: str, payload: dict) -> dict | list:
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=collector.HTTP_TIMEOUT) as resp:
+    with urllib.request.urlopen(req, timeout=timeout or collector.HTTP_TIMEOUT) as resp:
         body = resp.read()
     answer = json.loads(body.decode("utf-8")) if body else {}
     if not answer.get("ok", False):
@@ -403,7 +413,60 @@ def process_update(token: str, update: dict) -> None:
 # Основной сценарий
 # ------------------------------------------------------------
 
-def main() -> int:
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Меню Telegram-бота Хабра")
+    parser.add_argument(
+        "--loop",
+        action="store_true",
+        help="непрерывный опрос: отклик мгновенный, останов Ctrl+C (для локального запуска)",
+    )
+    return parser.parse_args(argv)
+
+
+def run_loop(token: str) -> int:
+    """Непрерывный режим: длинный опрос getUpdates, пока не остановят.
+
+    Каждое нажатие кнопки и команда обрабатываются сразу; смещение
+    пишется в bot_state после каждой порции — при перезапуске ничего
+    не повторится. Сетевые сбои не останавливают бота — пауза и повтор.
+    """
+    print("Бот работает. Пишите /menu и нажимайте кнопки — отклик мгновенный.")
+    print("Останов: Ctrl+C.")
+    offset = get_offset()
+    try:
+        while True:
+            payload = {
+                "timeout": LONG_POLL_SEC,
+                "allowed_updates": ["message", "callback_query"],
+                "offset": offset,
+            }
+            try:
+                updates = tg(token, "getUpdates", payload, timeout=LONG_POLL_HTTP_TIMEOUT)
+            except Exception as exc:
+                print(f"getUpdates: {exc} — повтор через 5 с")
+                time.sleep(5)
+                continue
+            if not isinstance(updates, list):
+                updates = []
+            for update in updates:
+                try:
+                    process_update(token, update)
+                    print(f"апдейт {update.get('update_id')} | обработан")
+                except Exception as exc:
+                    print(f"апдейт {update.get('update_id')} | ошибка: {exc}")
+            if updates:
+                offset = max(u["update_id"] for u in updates) + 1
+                try:
+                    set_offset(offset)
+                except Exception as exc:
+                    print(f"смещение не записано: {exc}")
+    except KeyboardInterrupt:
+        print("\nОстановлен.")
+        return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(sys.argv[1:] if argv is None else argv)
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     if not token:
         print("ОШИБКА: не задан TELEGRAM_BOT_TOKEN.")
@@ -416,6 +479,9 @@ def main() -> int:
         print(f"ОШИБКА: не удалось прочитать bot_state из Supabase: {exc}")
         print("Выполните миграцию db/008_bot_state.sql (README, раздел «Настройка»).")
         return 1
+
+    if args.loop:
+        return run_loop(token)
 
     payload: dict = {"timeout": 0, "allowed_updates": ["message", "callback_query"]}
     if offset:

@@ -526,11 +526,17 @@ class ArticleMessagesTests(unittest.TestCase):
         self.assertIn("(без названия)", parts[0]["text"])
 
 
-class BotMainEnvTests(unittest.TestCase):
+class BotParseArgsTests(unittest.TestCase):
+    def test_default_is_one_shot(self):
+        self.assertFalse(bot.parse_args([]).loop)
+
+    def test_loop_flag(self):
+        self.assertTrue(bot.parse_args(["--loop"]).loop)
+
     def test_main_fails_without_token(self):
         token_backup = os.environ.pop("TELEGRAM_BOT_TOKEN", None)
         try:
-            self.assertEqual(bot.main(), 1)
+            self.assertEqual(bot.main([]), 1)
         finally:
             if token_backup is not None:
                 os.environ["TELEGRAM_BOT_TOKEN"] = token_backup
