@@ -1,36 +1,39 @@
-# Меню Telegram-бота: опрос апдейтов каждые 5 минут.
-# Бот — интерактивный: кнопки категорий/подписок/статей обрабатываются
-# этим workflow. Отклик на нажатие занимает до ~5 минут — столько
-# ждёт ближайший плановый запуск. Очередь апдейтов не теряется:
-# смещение getUpdates хранится в bot_state.
-# Секреты приходят переменными окружения из настроек репозитория.
-# TELEGRAM_CHAT_ID боту не нужен: он отвечает в чат, откуда пришло сообщение.
+# Меню Telegram-бота: непрерывная работа в облаке.
+# GitHub ограничивает длительность джобы 6 часами, поэтому бот
+# перезапускается по расписанию: каждые 6 часов стартует новый прогон
+# bot.py --loop, старый при этом убивается (cancel-in-progress), чтобы
+# два бота не дрались за один getUpdates (Telegram отвечал бы 409).
+# Пауза между прогонами — пара минут раз в 6 часов.
+#
+# Важно: круглосуточный прогон расходует минуты Actions. Бесплатно —
+# только в публичном репозитории. В приватном квота 2000 минут/мес
+# заканчивается за ~33 часа: тогда перейти на webhook или VPS.
 name: Меню бота
 
 on:
   schedule:
-    - cron: "*/5 * * * *" # каждые 5 минут
-  workflow_dispatch: # кнопка «Run workflow» на странице Actions
+    - cron: "0 */6 * * *" # рестарт каждые 6 часов (00, 06, 12, 18 UTC)
+  workflow_dispatch: # кнопка «Run workflow» — так же поднимает бота
 
 permissions:
   contents: read
 
 concurrency:
   group: bot
-  cancel-in-progress: false
+  cancel-in-progress: true # новый прогон убивает старый — без конфликтов getUpdates
 
 jobs:
   poll:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 350 # чуть меньше лимита GitHub (360), чтобы уложиться в квоту джобы
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Обработка команд бота
+      - name: Бот в непрерывном режиме
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-        run: python bot.py
+        run: python bot.py --loop
