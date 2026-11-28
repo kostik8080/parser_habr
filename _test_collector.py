@@ -1,5 +1,6 @@
-"""Юнит-тесты сборщика и доставки: нормализация URL, разбор HTML/RSS, даты,
-.env, деление текста сводки на части (notifier).
+"""Юнит-тесты сборщика, сводки, доставки и меню бота: нормализация URL,
+разбор HTML/RSS, даты, .env, деление текста на части (notifier),
+кнопки и форматирование статьи (bot).
 
 Запуск:
     python _test_collector.py
@@ -26,6 +27,7 @@ os.environ.setdefault("SUPABASE_SERVICE_ROLE_KEY", "test-key")
 import collector  # noqa: E402
 import summarizer  # noqa: E402
 import notifier  # noqa: E402
+import bot  # noqa: E402
 
 
 class NormalizeUrlTests(unittest.TestCase):
@@ -338,6 +340,200 @@ class NotifierEnvTests(unittest.TestCase):
                 os.environ["TELEGRAM_BOT_TOKEN"] = token_backup
             if chat_backup is not None:
                 os.environ["TELEGRAM_CHAT_ID"] = chat_backup
+
+
+BOT_SUBS_SAMPLE = [
+    {"id": 1, "url": "https://habr.com/ru/users/krox/", "title": "krox"},
+    {"id": 2, "url": "https://habr.com/ru/hubs/python/", "title": "Python"},
+    {"id": 3, "url": "https://habr.com/ru/companies/beget/", "title": "Блог компании Beget"},
+]
+
+
+class ChunkTests(unittest.TestCase):
+    def test_empty(self):
+        self.assertEqual(bot.chunk([], 3), [])
+
+    def test_even(self):
+        self.assertEqual(bot.chunk([1, 2, 3, 4], 2), [[1, 2], [3, 4]])
+
+    def test_tail(self):
+        self.assertEqual(bot.chunk([1, 2, 3, 4, 5], 2), [[1, 2], [3, 4], [5]])
+
+
+class CutTitleTests(unittest.TestCase):
+    def test_short_kept(self):
+        self.assertEqual(bot.cut_title("Статья"), "Статья")
+
+    def test_long_cut_with_ellipsis(self):
+        cut = bot.cut_title("а" * 40)
+        self.assertEqual(len(cut), 24)
+        self.assertTrue(cut.endswith("…"))
+
+    def test_empty_and_none(self):
+        self.assertEqual(bot.cut_title(""), "(без названия)")
+        self.assertEqual(bot.cut_title(None), "(без названия)")
+
+
+class ClampTextTests(unittest.TestCase):
+    def test_short_kept(self):
+        self.assertEqual(bot.clamp_text("abc", 10), "abc")
+
+    def test_long_clamped(self):
+        clamped = bot.clamp_text("а" * 100, 50)
+        self.assertEqual(len(clamped), 50)
+        self.assertTrue(clamped.endswith("…"))
+
+
+class ParseCallbackTests(unittest.TestCase):
+    def test_menu(self):
+        self.assertEqual(bot.parse_callback("menu"), ("menu",))
+
+    def test_cat(self):
+        self.assertEqual(bot.parse_callback("cat:hub:2"), ("cat", "hub", 2))
+
+    def test_sub(self):
+        self.assertEqual(bot.parse_callback("sub:7:0"), ("sub", 7, 0))
+
+    def test_art(self):
+        self.assertEqual(bot.parse_callback("art:15"), ("art", 15))
+
+    def test_garbage_returns_none(self):
+        for bad in ("", None, "menu:2", "cat:wrong:0", "cat:hub:x", "sub:7", "art:", "art:x", "other:1"):
+            self.assertIsNone(bot.parse_callback(bad), bad)
+
+
+class MainMenuContentTests(unittest.TestCase):
+    def test_counts_per_kind(self):
+        text, keyboard = bot.main_menu_content(BOT_SUBS_SAMPLE)
+        buttons = [b["text"] for row in keyboard["inline_keyboard"] for b in row]
+        self.assertIn("Авторы (1)", buttons)
+        self.assertIn("Хабы (1)", buttons)
+        self.assertIn("Компании (1)", buttons)
+        self.assertIn("Выберите категорию", text)
+
+
+class CategoryContentTests(unittest.TestCase):
+    def test_buttons_and_pagination(self):
+        subs = [
+            {"id": i, "url": f"https://habr.com/ru/hubs/h{i}/", "title": f"Хаб {i}"}
+            for i in range(1, 11)  # 10 хабов → 2 страницы по 8
+        ]
+        text, keyboard = bot.category_content(subs, "hub", 0)
+        flat = [b for row in keyboard["inline_keyboard"] for b in row]
+        self.assertEqual(len(flat), 8 + 2)  # 8 подписок + «Вперёд ›» + «Меню»
+        self.assertIn("Вперёд ›", [b["text"] for b in flat])
+        self.assertIn("из 2", text)
+
+        text2, keyboard2 = bot.category_content(subs, "hub", 1)
+        flat2 = [b for row in keyboard2["inline_keyboard"] for b in row]
+        self.assertEqual(len(flat2), 2 + 2)  # 2 подписки + «‹ Назад» + «Меню»
+        self.assertIn("‹ Назад", [b["text"] for b in flat2])
+
+    def test_empty_kind_shows_menu_button(self):
+        # в наборе нет авторов — категория пуста, остаётся только «Меню»
+        hub_only = [s for s in BOT_SUBS_SAMPLE if summarizer.kind_from_url(s["url"]) == "hub"]
+        text, keyboard = bot.category_content(hub_only, "author", 0)
+        flat = [b for row in keyboard["inline_keyboard"] for b in row]
+        self.assertEqual([b["text"] for b in flat], ["Меню"])
+        self.assertIn("подписок нет", text)
+
+    def test_page_over_bounds_clamped(self):
+        subs = [
+            {"id": i, "url": f"https://habr.com/ru/hubs/h{i}/", "title": f"Хаб {i}"}
+            for i in range(1, 3)
+        ]
+        _, keyboard = bot.category_content(subs, "hub", 99)
+        flat = [b for row in keyboard["inline_keyboard"] for b in row]
+        self.assertEqual(len(flat), 2 + 1)  # обе подписки + «Меню», без «Вперёд»
+        self.assertNotIn("Вперёд ›", [b["text"] for b in flat])
+
+
+class ArticlesContentTests(unittest.TestCase):
+    HUB_SUB = {"id": 2, "url": "https://habr.com/ru/hubs/python/", "title": "Python"}
+
+    def test_buttons_and_pages(self):
+        events = [
+            {"id": i, "title": f"Статья {i}"} for i in range(1, 8)  # 7 → 2 страницы по 6
+        ]
+        text, keyboard = bot.articles_content(self.HUB_SUB, events, 0)
+        flat = [b for row in keyboard["inline_keyboard"] for b in row]
+        self.assertEqual([b["text"] for b in flat[:6]], [f"Статья {i}" for i in range(1, 7)])
+        self.assertIn("›", [b["text"] for b in flat])
+        self.assertIn("Статей найдено: 7", text)
+
+        _, keyboard2 = bot.articles_content(self.HUB_SUB, events, 1)
+        flat2 = [b for row in keyboard2["inline_keyboard"] for b in row]
+        self.assertEqual(flat2[0]["text"], "Статья 7")
+
+    def test_no_events(self):
+        text, keyboard = bot.articles_content(self.HUB_SUB, [], 0)
+        flat = [b for row in keyboard["inline_keyboard"] for b in row]
+        self.assertEqual([b["text"] for b in flat], ["Категория", "Меню"])
+        self.assertIn("статей в базе пока нет", text)
+
+
+class ArticleMessagesTests(unittest.TestCase):
+    EVENT = {
+        "id": 1,
+        "title": "Статья про Python",
+        "material_url": "https://habr.com/ru/articles/111",
+        "description": "Короткое описание",
+        "image_url": "https://habr.com/pic/1.jpg",
+        "author_alias": "krox",
+        "hubs": ["Python"],
+    }
+
+    def test_with_photo_two_messages_in_order(self):
+        parts = bot.article_messages(self.EVENT)
+        self.assertEqual(len(parts), 2)
+        self.assertEqual(parts[0]["photo"], "https://habr.com/pic/1.jpg")
+        self.assertIn('<a href="https://habr.com/ru/articles/111">Статья про Python</a>', parts[0]["caption"])
+        # после фото — описание и ссылка
+        self.assertIn("Короткое описание", parts[1]["text"])
+        self.assertIn("автор: @krox", parts[1]["text"])
+        self.assertIn("хабы: Python", parts[1]["text"])
+        self.assertIn("Читать: https://habr.com/ru/articles/111", parts[1]["text"])
+
+    def test_without_photo_single_message(self):
+        event = {k: v for k, v in self.EVENT.items() if k != "image_url"}
+        parts = bot.article_messages(event)
+        self.assertEqual(len(parts), 1)
+        self.assertIn("Статья про Python", parts[0]["text"])
+        self.assertIn("Короткое описание", parts[0]["text"])
+        self.assertIn("Читать: https://habr.com/ru/articles/111", parts[0]["text"])
+
+    def test_html_is_escaped(self):
+        event = {
+            **{k: v for k, v in self.EVENT.items() if k != "image_url"},
+            "title": "<b>Титул & кавычки</b>",
+        }
+        text = bot.article_messages(event)[0]["text"]
+        self.assertIn("&lt;b&gt;Титул &amp; кавычки&lt;/b&gt;", text)
+        self.assertNotIn("<b>Титул", text)  # чужой HTML не исполняется
+
+    def test_long_description_clamped(self):
+        event = {
+            **{k: v for k, v in self.EVENT.items() if k != "image_url"},
+            "description": "а" * 1000,
+        }
+        text = bot.article_messages(event)[0]["text"]
+        self.assertLessEqual(len(text), 1000 + 200)  # описание ужато, добаки не ломают
+        self.assertIn("…", text)
+
+    def test_empty_fields_do_not_crash(self):
+        parts = bot.article_messages({"id": 9})
+        self.assertEqual(len(parts), 1)
+        self.assertIn("(без названия)", parts[0]["text"])
+
+
+class BotMainEnvTests(unittest.TestCase):
+    def test_main_fails_without_token(self):
+        token_backup = os.environ.pop("TELEGRAM_BOT_TOKEN", None)
+        try:
+            self.assertEqual(bot.main(), 1)
+        finally:
+            if token_backup is not None:
+                os.environ["TELEGRAM_BOT_TOKEN"] = token_backup
 
 
 if __name__ == "__main__":

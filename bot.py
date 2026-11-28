@@ -1,0 +1,456 @@
+"""Интерактивное меню Telegram-бота: категории подписок, выбор статьи.
+
+Запуск:
+    python bot.py
+
+Опрашивает getUpdates (смещение хранится в таблице bot_state) и обрабатывает
+команды /start, /menu и нажатия инлайн-кнопок:
+
+    Меню → категория (авторы / хабы / компании) → подписка → статья.
+
+Статья приходит в том виде, в каком её удобно читать в Telegram:
+заголовок (ссылкой) → фотография → описание и ссылка «Читать».
+Если в ленте у статьи не было картинки, она уходит одним текстовым
+сообщением. Статьи берутся из последних 200 событий в таблице events
+(их туда складывает часовой сборщик).
+
+Секреты те же, что у остального проекта: SUPABASE_URL,
+SUPABASE_SERVICE_ROLE_KEY, TELEGRAM_BOT_TOKEN (см. .env.example).
+TELEGRAM_CHAT_ID боту не нужен — он отвечает в тот чат, откуда пришло
+сообщение.
+"""
+
+from __future__ import annotations
+
+import html
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+
+import collector
+import summarizer
+
+# ------------------------------------------------------------
+# Telegram Bot API
+# ------------------------------------------------------------
+
+TELEGRAM_API_BASE = "https://api.telegram.org"
+PAGE_SIZE = 8  # подписок на страницу меню
+ARTICLES_PAGE = 6  # статей на страницу списка
+BUTTON_TITLE_LIMIT = 24  # длина подписи кнопки статьи
+DESCRIPTION_LIMIT = 700  # длина описания статьи в сообщении
+PAUSE_SEC = 1.0  # пауза между сообщениями, чтобы не упереться в лимит
+
+
+def tg(token: str, method: str, payload: dict) -> dict | list:
+    """Вызов метода Bot API. Возвращает result из ответа."""
+    url = f"{TELEGRAM_API_BASE}/bot{token}/{method}"
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=collector.HTTP_TIMEOUT) as resp:
+        body = resp.read()
+    answer = json.loads(body.decode("utf-8")) if body else {}
+    if not answer.get("ok", False):
+        raise RuntimeError(f"Telegram {method}: {answer.get('description', 'без описания')}")
+    return answer.get("result", {})
+
+
+def send_message(token: str, chat_id: int, text: str, keyboard: dict | None = None) -> None:
+    payload = {
+        "chat_id": chat_id,
+        "text": text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+    }
+    if keyboard:
+        payload["reply_markup"] = keyboard
+    tg(token, "sendMessage", payload)
+
+
+def send_photo(token: str, chat_id: int, photo_url: str, caption: str) -> None:
+    tg(
+        token,
+        "sendPhoto",
+        {"chat_id": chat_id, "photo": photo_url, "caption": caption, "parse_mode": "HTML"},
+    )
+
+
+def edit_message(token: str, chat_id: int, message_id: int, text: str, keyboard: dict) -> None:
+    """Меняет текст и кнопки сообщения меню (вместо потока новых сообщений)."""
+    payload = {
+        "chat_id": chat_id,
+        "message_id": message_id,
+        "text": text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+        "reply_markup": keyboard,
+    }
+    try:
+        tg(token, "editMessageText", payload)
+    except (urllib.error.HTTPError, RuntimeError, OSError):
+        # старое сообщение нельзя править (протухло) — присылаем новое
+        send_message(token, chat_id, text, keyboard)
+
+
+def answer_callback(token: str, callback_id: str) -> None:
+    """Обязательно подтверждаем нажатие, иначе у кнопки вечно висит «часики»."""
+    try:
+        tg(token, "answerCallbackQuery", {"callback_query_id": callback_id})
+    except (urllib.error.HTTPError, RuntimeError, OSError):
+        pass
+
+
+# ------------------------------------------------------------
+# Кнопки и данные колбэков
+# ------------------------------------------------------------
+
+KINDS = ("author", "hub", "company")
+KIND_TITLES = {"author": "Авторы", "hub": "Хабы", "company": "Компании"}
+
+
+def btn(text: str, data: str) -> dict:
+    return {"text": text, "callback_data": data}
+
+
+def kb(rows: list[list[dict]]) -> dict:
+    return {"inline_keyboard": rows}
+
+
+def cb_cat(kind: str, page: int) -> str:
+    return f"cat:{kind}:{max(page, 0)}"
+
+
+def cb_sub(sub_id: int, page: int) -> str:
+    return f"sub:{sub_id}:{max(page, 0)}"
+
+
+def cb_art(event_id: int) -> str:
+    return f"art:{event_id}"
+
+
+def parse_callback(data: str | None):
+    """Раскладывает данные колбэка. Форматы:
+
+    menu | cat:<kind>:<страница> | sub:<id>:<страница> | art:<id>
+    Возвращает кортеж или None, если данные не опознаны.
+    """
+    if not data:
+        return None
+    parts = data.split(":")
+    if parts[0] == "menu" and len(parts) == 1:
+        return ("menu",)
+    if parts[0] == "cat" and len(parts) == 3 and parts[1] in KINDS:
+        try:
+            return ("cat", parts[1], int(parts[2]))
+        except ValueError:
+            return None
+    if parts[0] == "sub" and len(parts) == 3:
+        try:
+            return ("sub", int(parts[1]), int(parts[2]))
+        except ValueError:
+            return None
+    if parts[0] == "art" and len(parts) == 2:
+        try:
+            return ("art", int(parts[1]))
+        except ValueError:
+            return None
+    return None
+
+
+# ------------------------------------------------------------
+# Чистые построители текста и клавиатур
+# ------------------------------------------------------------
+
+def chunk(items: list, size: int) -> list[list]:
+    return [items[i : i + size] for i in range(0, len(items), size)]
+
+
+def cut_title(text: str | None, limit: int = BUTTON_TITLE_LIMIT) -> str:
+    """Подпись кнопки статьи: короткая и не пустая."""
+    text = (text or "").strip()
+    if not text:
+        return "(без названия)"
+    if len(text) <= limit:
+        return text
+    return text[: limit - 1].rstrip() + "…"
+
+
+def clamp_text(text: str, limit: int = DESCRIPTION_LIMIT) -> str:
+    if len(text) <= limit:
+        return text
+    return text[: limit - 1].rstrip() + "…"
+
+
+def main_menu_content(subs: list[dict]) -> tuple[str, dict]:
+    """Главное меню: три категории с количеством подписок."""
+    counts = {kind: 0 for kind in KINDS}
+    for sub in subs:
+        kind = summarizer.kind_from_url(sub.get("url"))
+        if kind in counts:
+            counts[kind] += 1
+    text = "Меню подписок\nВыберите категорию — внутри подписки, по каждой — последние статьи."
+    rows = [[btn(f"{KIND_TITLES[kind]} ({counts[kind]})", cb_cat(kind, 0))] for kind in KINDS]
+    return text, kb(rows)
+
+
+def category_content(subs: list[dict], kind: str, page: int) -> tuple[str, dict]:
+    """Страница категории: подписки по 2 кнопки в ряд + навигация."""
+    items = [s for s in subs if summarizer.kind_from_url(s.get("url")) == kind]
+    pages = max(1, (len(items) + PAGE_SIZE - 1) // PAGE_SIZE) if items else 0
+    if not items:
+        return f"В категории «{KIND_TITLES.get(kind, kind)}» подписок нет.", kb([[btn("Меню", "menu")]])
+    page = min(max(page, 0), pages - 1)
+    rows = []
+    for pair in chunk(items[page * PAGE_SIZE : (page + 1) * PAGE_SIZE], 2):
+        rows.append([btn(cut_title(s.get("title") or alias_fallback(s), 30), cb_sub(s["id"], 0)) for s in pair])
+    nav = [btn("Меню", "menu")]
+    if page > 0:
+        nav.insert(0, btn("‹ Назад", cb_cat(kind, page - 1)))
+    if page < pages - 1:
+        nav.append(btn("Вперёд ›", cb_cat(kind, page + 1)))
+    rows.append(nav)
+    text = f"{KIND_TITLES.get(kind, kind)} — подписок {len(items)}\nСтраница {page + 1} из {pages}. Нажмите подписку, чтобы увидеть её статьи."
+    return text, kb(rows)
+
+
+def alias_fallback(sub: dict) -> str:
+    return summarizer.alias_from_url(sub.get("url")) or "(без имени)"
+
+
+def articles_content(sub: dict, matched: list[dict], page: int) -> tuple[str, dict]:
+    """Список статей по подписке: кнопки-заголовки + навигация."""
+    kind = summarizer.kind_from_url(sub.get("url"))
+    title = sub.get("title") or alias_fallback(sub)
+    if not matched:
+        text = f"По подписке «{cut_title(title, 40)}» статей в базе пока нет.\nСборщик ходит за ними каждый час — загляните позже."
+        return text, kb([[btn("Категория", cb_cat(kind, 0))], [btn("Меню", "menu")]])
+    pages = (len(matched) + ARTICLES_PAGE - 1) // ARTICLES_PAGE
+    page = min(max(page, 0), pages - 1)
+    rows = [[btn(cut_title(e.get("title")), cb_art(e["id"]))] for e in matched[page * ARTICLES_PAGE : (page + 1) * ARTICLES_PAGE]]
+    nav = []
+    if page > 0:
+        nav.append(btn("‹", cb_sub(sub["id"], page - 1)))
+    if page < pages - 1:
+        nav.append(btn("›", cb_sub(sub["id"], page + 1)))
+    if nav:
+        rows.append(nav)
+    rows.append([btn("Категория", cb_cat(kind, 0)), btn("Меню", "menu")])
+    text = (
+        f"Подписка: {cut_title(title, 40)}\n"
+        f"Статей найдено: {len(matched)}. Страница {page + 1} из {pages}.\n"
+        "Нажмите на статью — пришлю заголовок, фотографию и описание."
+    )
+    return text, kb(rows)
+
+
+def article_messages(event: dict) -> list[dict]:
+    """Статья к прочтению: заголовок → фотография → описание.
+
+    С фото — два сообщения (фото с заголовком-подписью, затем описание
+    и ссылка). Без фото — одно текстовое. Возвращает список сообщений;
+    каждое — либо {"photo": ..., "caption": ...}, либо {"text": ...}.
+    """
+    title = (event.get("title") or "").strip() or "(без названия)"
+    url = event.get("material_url") or ""
+    title_inner = html.escape(title)
+    if url:
+        title_html = f'<b><a href="{html.escape(url, quote=True)}">{title_inner}</a></b>'
+    else:
+        title_html = f"<b>{title_inner}</b>"
+
+    meta = []
+    if event.get("author_alias"):
+        meta.append("автор: @" + event["author_alias"])
+    if event.get("hubs"):
+        meta.append("хабы: " + ", ".join(event["hubs"]))
+    body_lines = []
+    description = clamp_text((event.get("description") or "").strip())
+    if description:
+        body_lines.append(html.escape(description))
+    if meta:
+        body_lines.append(html.escape(" · ".join(meta)))
+    if url:
+        body_lines.append("Читать: " + url)
+    body = "\n\n".join(body_lines) or "—"
+
+    if event.get("image_url"):
+        return [{"photo": event["image_url"], "caption": title_html}, {"text": body}]
+    return [{"text": title_html + "\n\n" + body}]
+
+
+# ------------------------------------------------------------
+# Данные из Supabase
+# ------------------------------------------------------------
+
+def fetch_subs() -> list[dict]:
+    return collector.supabase_get(
+        "subscriptions", params="select=id,url,title&is_active=eq.true&order=id.asc"
+    )
+
+
+def fetch_events() -> list[dict]:
+    """Последние события — по ним строятся списки статей по подпискам."""
+    return collector.supabase_get(
+        "events",
+        params=(
+            "select=id,material_url,title,description,image_url,published_at,author_alias,hubs"
+            "&order=collected_at.desc&limit=200"
+        ),
+    )
+
+
+def matched_events(sub: dict, events: list[dict]) -> list[dict]:
+    """События, соответствующие одной подписке (та же логика, что в сводке)."""
+    return [e for e in events if summarizer.match_subscriptions(e, [sub])]
+
+
+def get_offset() -> int:
+    rows = collector.supabase_get("bot_state", params="select=update_offset&id=eq.1")
+    return int(rows[0]["update_offset"]) if rows else 0
+
+
+def set_offset(value: int) -> None:
+    collector.supabase_patch("bot_state", 1, {"update_offset": value})
+
+
+# ------------------------------------------------------------
+# Обработка апдейтов
+# ------------------------------------------------------------
+
+def handle_message(token: str, message: dict) -> None:
+    chat_id = message["chat"]["id"]
+    text = (message.get("text") or "").strip()
+    if text.startswith("/start") or text.startswith("/menu") or not text:
+        menu_text, keyboard = main_menu_content(fetch_subs())
+        send_message(token, chat_id, menu_text, keyboard)
+    else:
+        send_message(token, chat_id, "Я бот-сводка Хабра. Напишите /menu — покажу подписки и статьи.")
+
+
+def handle_callback(token: str, callback: dict) -> None:
+    answer_callback(token, callback["id"])
+    message = callback.get("message") or {}
+    chat_id = message.get("chat", {}).get("id") or callback.get("from", {}).get("id")
+    message_id = message.get("message_id")
+
+    def show(text: str, keyboard: dict) -> None:
+        if message_id:
+            edit_message(token, chat_id, message_id, text, keyboard)
+        else:
+            send_message(token, chat_id, text, keyboard)
+
+    parsed = parse_callback(callback.get("data"))
+    if parsed is None or parsed[0] == "menu":
+        menu_text, keyboard = main_menu_content(fetch_subs())
+        show(menu_text, keyboard)
+        return
+
+    if parsed[0] == "cat":
+        _, kind, page = parsed
+        text, keyboard = category_content(fetch_subs(), kind, page)
+        show(text, keyboard)
+        return
+
+    if parsed[0] == "sub":
+        _, sub_id, page = parsed
+        sub = next((s for s in fetch_subs() if s["id"] == sub_id), None)
+        if sub is None:
+            menu_text, keyboard = main_menu_content(fetch_subs())
+            show(menu_text, keyboard)
+            return
+        matched = matched_events(sub, fetch_events())
+        text, keyboard = articles_content(sub, matched, page)
+        show(text, keyboard)
+        return
+
+    if parsed[0] == "art":
+        _, event_id = parsed
+        event = next((e for e in fetch_events() if e["id"] == event_id), None)
+        if event is None:
+            send_message(
+                token,
+                chat_id,
+                "Статья не нашлась среди последних 200 событий. Откройте меню заново: /menu",
+            )
+            return
+        for part in article_messages(event):
+            if "photo" in part:
+                try:
+                    send_photo(token, chat_id, part["photo"], part["caption"])
+                except (urllib.error.HTTPError, RuntimeError, OSError):
+                    # фотография не отдалась (истёк URL, защита CDN) — заголовок текстом
+                    send_message(token, chat_id, part["caption"])
+            else:
+                send_message(token, chat_id, part["text"])
+            time.sleep(PAUSE_SEC)
+
+
+def process_update(token: str, update: dict) -> None:
+    if "message" in update:
+        handle_message(token, update["message"])
+    elif "callback_query" in update:
+        handle_callback(token, update["callback_query"])
+
+
+# ------------------------------------------------------------
+# Основной сценарий
+# ------------------------------------------------------------
+
+def main() -> int:
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    if not token:
+        print("ОШИБКА: не задан TELEGRAM_BOT_TOKEN.")
+        print("Токен выдаёт @BotFather (README, раздел «Настройка»).")
+        return 1
+
+    try:
+        offset = get_offset()
+    except Exception as exc:
+        print(f"ОШИБКА: не удалось прочитать bot_state из Supabase: {exc}")
+        print("Выполните миграцию db/008_bot_state.sql (README, раздел «Настройка»).")
+        return 1
+
+    payload: dict = {"timeout": 0, "allowed_updates": ["message", "callback_query"]}
+    if offset:
+        payload["offset"] = offset
+    try:
+        updates = tg(token, "getUpdates", payload)
+    except Exception as exc:
+        print(f"ОШИБКА: getUpdates: {exc}")
+        return 1
+    if not isinstance(updates, list):
+        updates = []
+
+    if not updates:
+        print("Апдейтов нет.")
+        return 0
+
+    processed = 0
+    errors = 0
+    for update in updates:
+        try:
+            process_update(token, update)
+            processed += 1
+        except Exception as exc:
+            errors += 1
+            print(f"апдейт {update.get('update_id')} | ошибка: {exc}")
+
+    new_offset = max(u["update_id"] for u in updates) + 1
+    try:
+        set_offset(new_offset)
+    except Exception as exc:
+        print(f"ВНИМАНИЕ: смещение не записано ({exc}) — следующий прогон повторит апдейты.")
+
+    print(f"ИТОГО: апдейтов {len(updates)}, обработано {processed}, с ошибкой {errors}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
