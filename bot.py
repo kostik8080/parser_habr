@@ -7,7 +7,8 @@
                           # останавливается Ctrl+C (для локального запуска)
 
 Опрашивает getUpdates (смещение хранится в таблице bot_state) и обрабатывает
-команды /start, /menu и нажатия инлайн-кнопок:
+команды /start, /menu, /help (старые команды — /categories, /digest и др. —
+тоже отвечают по смыслу) и нажатия инлайн-кнопок:
 
     Меню → категория (авторы / хабы / компании) → подписка → статья.
 
@@ -123,6 +124,53 @@ def answer_callback(token: str, callback_id: str) -> None:
 
 KINDS = ("author", "hub", "company")
 KIND_TITLES = {"author": "Авторы", "hub": "Хабы", "company": "Компании"}
+
+# Список команд бота — то, что видно в мобильном Telegram по кнопке «/».
+# Задаётся при старте через setMyCommands и переписывает устаревший список
+# (например, заданный ранее через BotFather): остаются только рабочие
+# команды с русскими подписями.
+BOT_COMMANDS = [
+    {"command": "start", "description": "Открыть меню подписок"},
+    {"command": "menu", "description": "Открыть меню подписок"},
+    {"command": "help", "description": "Что умеет бот"},
+]
+
+MENU_COMMANDS = ("/start", "/menu", "/categories")  # /categories — прежняя команда, теперь просто меню
+
+HELP_TEXT = (
+    "Бот-сводка Хабра. Что умеет:\n"
+    "• /menu — категории подписок: авторы, хабы, компании;\n"
+    "• внутри — подписки и последние статьи: заголовок → фото → описание;\n"
+    "• дайджест по подпискам приходит в чат утром автоматически."
+)
+
+DIGEST_TEXT = (
+    "Дайджест по всем подпискам приходит в чат автоматически каждое утро "
+    "(05:10 UTC — workflow daily-digest). Открыть меню: /menu"
+)
+
+SUBS_TEXT = (
+    "Подписками пока управляют в базе Supabase (таблица subscriptions, README, "
+    "раздел «Подписки»). Кнопки управления в боте — в планах. "
+    "Читать статьи по текущим подпискам: /menu"
+)
+
+UNKNOWN_COMMAND_TEXT = (
+    "Не знаю такой команды. Доступны: /menu — меню подписок, /help — справка."
+)
+
+
+def set_my_commands(token: str) -> None:
+    """Обновляет список команд бота (меню «/» в Telegram) на русский.
+
+    Переписывает устаревший список — старые команды (/categories, /digest,
+    /subscribe…) исчезают из меню. Вызывается при каждом старте бота;
+    сбой не критичен: бот работает и со старым списком.
+    """
+    try:
+        tg(token, "setMyCommands", {"commands": BOT_COMMANDS})
+    except Exception as exc:
+        print(f"ВНИМАНИЕ: список команд не обновлён ({exc})")
 
 
 def btn(text: str, data: str) -> dict:
@@ -334,14 +382,32 @@ def set_offset(value: int) -> None:
 # Обработка апдейтов
 # ------------------------------------------------------------
 
+def command_of(text: str) -> str:
+    """Имя команды из текста сообщения: «/menu@bot арг» → «/menu».
+
+    Пустая строка — сообщение не команда (обычный текст или пустое).
+    """
+    if not text.startswith("/"):
+        return ""
+    first = text.split()[0] if text.split() else ""
+    return first.split("@")[0].lower()
+
+
 def handle_message(token: str, message: dict) -> None:
     chat_id = message["chat"]["id"]
     text = (message.get("text") or "").strip()
-    if text.startswith("/start") or text.startswith("/menu") or not text:
+    command = command_of(text)
+    if command in MENU_COMMANDS or not text:
         menu_text, keyboard = main_menu_content(fetch_subs())
         send_message(token, chat_id, menu_text, keyboard)
+    elif command == "/help":
+        send_message(token, chat_id, HELP_TEXT)
+    elif command == "/digest":
+        send_message(token, chat_id, DIGEST_TEXT)
+    elif command in ("/subscribe", "/unsubscribe", "/my_subs"):
+        send_message(token, chat_id, SUBS_TEXT)
     else:
-        send_message(token, chat_id, "Я бот-сводка Хабра. Напишите /menu — покажу подписки и статьи.")
+        send_message(token, chat_id, UNKNOWN_COMMAND_TEXT)
 
 
 def handle_callback(token: str, callback: dict) -> None:
@@ -472,6 +538,9 @@ def main(argv: list[str] | None = None) -> int:
         print("ОШИБКА: не задан TELEGRAM_BOT_TOKEN.")
         print("Токен выдаёт @BotFather (README, раздел «Настройка»).")
         return 1
+
+    # список команд в меню Telegram — русские подписи, только рабочие команды
+    set_my_commands(token)
 
     try:
         offset = get_offset()

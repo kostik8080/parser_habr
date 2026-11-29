@@ -526,6 +526,78 @@ class ArticleMessagesTests(unittest.TestCase):
         self.assertIn("(без названия)", parts[0]["text"])
 
 
+class BotCommandsTests(unittest.TestCase):
+    """Команды бота: список для меню Telegram и маршрутизация сообщений."""
+
+    def test_bot_commands_shape(self):
+        # только рабочие команды, с русскими подписями
+        self.assertEqual([c["command"] for c in bot.BOT_COMMANDS], ["start", "menu", "help"])
+        for item in bot.BOT_COMMANDS:
+            self.assertRegex(item["command"], r"^[a-z_]{1,32}$")
+            self.assertTrue(item["description"].strip())
+
+    def test_command_of_extracts_name(self):
+        self.assertEqual(bot.command_of("/menu"), "/menu")
+        self.assertEqual(bot.command_of("/MENU"), "/menu")
+        self.assertEqual(bot.command_of("/menu@habr_digest_bot"), "/menu")
+        self.assertEqual(bot.command_of("/start go"), "/start")
+        self.assertEqual(bot.command_of("привет"), "")
+        self.assertEqual(bot.command_of(""), "")
+
+    def _patch_send_message(self, sent: list):
+        original = bot.send_message
+        bot.send_message = lambda token, chat_id, text, keyboard=None: sent.append((chat_id, text))
+        return original
+
+    def test_handle_message_routes_old_commands(self):
+        # старые команды не молчат: каждая отвечает по смыслу
+        sent = []
+        original = self._patch_send_message(sent)
+        try:
+            for command in ("/help", "/digest", "/subscribe", "/unsubscribe", "/my_subs"):
+                bot.handle_message("T", {"chat": {"id": 42}, "text": command})
+        finally:
+            bot.send_message = original
+        self.assertEqual(len(sent), 5)
+        self.assertTrue(all(chat_id == 42 for chat_id, _ in sent))
+        self.assertIn("Что умеет", sent[0][1])  # /help
+        self.assertIn("Дайджест", sent[1][1])  # /digest
+        for _, text in sent[2:]:  # подписочные команды — про управление подписками
+            self.assertIn("Подписками", text)
+
+    def test_handle_message_unknown_command_hints_menu(self):
+        sent = []
+        original = self._patch_send_message(sent)
+        try:
+            bot.handle_message("T", {"chat": {"id": 42}, "text": "abc"})
+        finally:
+            bot.send_message = original
+        self.assertEqual(sent, [(42, bot.UNKNOWN_COMMAND_TEXT)])
+
+    def test_set_my_commands_sends_payload(self):
+        calls = []
+        original = bot.tg
+        bot.tg = lambda token, method, payload, timeout=None: (calls.append((method, payload)), {})[1]
+        try:
+            bot.set_my_commands("T")
+        finally:
+            bot.tg = original
+        self.assertEqual(calls, [("setMyCommands", {"commands": bot.BOT_COMMANDS})])
+
+    def test_set_my_commands_failure_is_not_fatal(self):
+        # сбой сети при обновлении списка не должен ронять бота
+        original = bot.tg
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("offline")
+
+        bot.tg = boom
+        try:
+            bot.set_my_commands("T")  # не поднимает исключение
+        finally:
+            bot.tg = original
+
+
 class BotParseArgsTests(unittest.TestCase):
     def test_default_is_one_shot(self):
         self.assertFalse(bot.parse_args([]).loop)
