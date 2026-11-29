@@ -258,8 +258,32 @@ def main_menu_content(subs: list[dict]) -> tuple[str, dict]:
     return text, kb(rows)
 
 
-def category_content(subs: list[dict], kind: str, page: int) -> tuple[str, dict]:
-    """Страница категории: подписки по 2 кнопки в ряд + навигация."""
+def matched_count(sub: dict, events: list[dict]) -> int:
+    """Сколько событий в базе соответствует подписке (для счётчика на кнопке)."""
+    return sum(1 for e in events if summarizer.match_subscriptions(e, [sub]))
+
+
+def sub_button_title(sub: dict, events: list[dict] | None) -> str:
+    """Подпись кнопки подписки; со событиями — счётчик статей: «Python (12)».
+
+    Счётчик влезает в кнопку: имя урезается сильнее обычного.
+    """
+    limit = 30 if events is None else 26
+    title = cut_title(sub.get("title") or alias_fallback(sub), limit)
+    if events is None:
+        return title
+    return f"{title} ({matched_count(sub, events)})"
+
+
+def category_content(
+    subs: list[dict], kind: str, page: int, events: list[dict] | None = None
+) -> tuple[str, dict]:
+    """Страница категории: подписки по 2 кнопки в ряд + навигация.
+
+    Если переданы события (events), на кнопках подписок показывается
+    число статей в базе — сразу видно, где уже есть что почитать,
+    а где сборщик ещё ничего не принёс.
+    """
     items = [s for s in subs if summarizer.kind_from_url(s.get("url")) == kind]
     pages = max(1, (len(items) + PAGE_SIZE - 1) // PAGE_SIZE) if items else 0
     if not items:
@@ -267,14 +291,17 @@ def category_content(subs: list[dict], kind: str, page: int) -> tuple[str, dict]
     page = min(max(page, 0), pages - 1)
     rows = []
     for pair in chunk(items[page * PAGE_SIZE : (page + 1) * PAGE_SIZE], 2):
-        rows.append([btn(cut_title(s.get("title") or alias_fallback(s), 30), cb_sub(s["id"], 0)) for s in pair])
+        rows.append([btn(sub_button_title(s, events), cb_sub(s["id"], 0)) for s in pair])
     nav = [btn("Меню", "menu")]
     if page > 0:
         nav.insert(0, btn("‹ Назад", cb_cat(kind, page - 1)))
     if page < pages - 1:
         nav.append(btn("Вперёд ›", cb_cat(kind, page + 1)))
     rows.append(nav)
-    text = f"{KIND_TITLES.get(kind, kind)} — подписок {len(items)}\nСтраница {page + 1} из {pages}. Нажмите подписку, чтобы увидеть её статьи."
+    text = f"{KIND_TITLES.get(kind, kind)} — подписок {len(items)}\nСтраница {page + 1} из {pages}."
+    if events is not None:
+        text += "\nВ скобках на кнопках — сколько статей уже в базе."
+    text += "\nНажмите подписку, чтобы увидеть её статьи."
     return text, kb(rows)
 
 
@@ -430,7 +457,7 @@ def handle_callback(token: str, callback: dict) -> None:
 
     if parsed[0] == "cat":
         _, kind, page = parsed
-        text, keyboard = category_content(fetch_subs(), kind, page)
+        text, keyboard = category_content(fetch_subs(), kind, page, fetch_events())
         show(text, keyboard)
         return
 

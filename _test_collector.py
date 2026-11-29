@@ -448,6 +448,52 @@ class CategoryContentTests(unittest.TestCase):
         self.assertNotIn("Вперёд ›", [b["text"] for b in flat])
 
 
+class CategoryCountsTests(unittest.TestCase):
+    """Счётчики статей на кнопках подписок внутри категории."""
+
+    EVENTS = [
+        {"id": 1, "title": "Статья 1", "hubs": ["Python"]},
+        {"id": 2, "title": "Статья 2", "hubs": ["Python"]},
+        {"id": 3, "title": "Статья 3", "hubs": ["CSS"]},
+        {"id": 4, "title": "Статья 4", "author_alias": "krox"},
+    ]
+
+    def test_matched_count(self):
+        hub = BOT_SUBS_SAMPLE[1]  # Python
+        self.assertEqual(bot.matched_count(hub, self.EVENTS), 2)
+        self.assertEqual(bot.matched_count(hub, []), 0)
+        author = BOT_SUBS_SAMPLE[0]  # krox
+        self.assertEqual(bot.matched_count(author, self.EVENTS), 1)
+
+    def test_button_shows_count(self):
+        text, keyboard = bot.category_content(BOT_SUBS_SAMPLE, "hub", 0, self.EVENTS)
+        flat = [b["text"] for row in keyboard["inline_keyboard"] for b in row]
+        self.assertIn("Python (2)", flat)
+        self.assertIn("В скобках на кнопках", text)
+
+    def test_zero_count_is_visible(self):
+        # по хабу Python статей нет — кнопка честно показывает (0)
+        events = [{"id": 9, "title": "s", "hubs": ["CSS"]}]
+        text, keyboard = bot.category_content(BOT_SUBS_SAMPLE, "hub", 0, events)
+        flat = [b["text"] for row in keyboard["inline_keyboard"] for b in row]
+        self.assertIn("Python (0)", flat)
+
+    def test_count_fits_button_limit(self):
+        events = [{"id": i, "title": "t", "hubs": ["Python"]} for i in range(1, 123)]
+        _, keyboard = bot.category_content(BOT_SUBS_SAMPLE, "hub", 0, events)
+        for row in keyboard["inline_keyboard"]:
+            for b in row:
+                self.assertLessEqual(len(b["text"]), 64)  # лимит подписи кнопки Telegram
+
+    def test_without_events_counts_are_hidden(self):
+        # прежнее поведение (события не переданы) — кнопки без счётчиков
+        text, keyboard = bot.category_content(BOT_SUBS_SAMPLE, "hub", 0)
+        flat = [b["text"] for row in keyboard["inline_keyboard"] for b in row]
+        self.assertIn("Python", flat)
+        self.assertNotIn("Python (", " ".join(flat))
+        self.assertNotIn("В скобках", text)
+
+
 class ArticlesContentTests(unittest.TestCase):
     HUB_SUB = {"id": 2, "url": "https://habr.com/ru/hubs/python/", "title": "Python"}
 
