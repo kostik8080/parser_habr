@@ -160,17 +160,42 @@ UNKNOWN_COMMAND_TEXT = (
 )
 
 
+# Области и языки, в которых Telegram хранит список команд бота:
+# отдельно область по умолчанию, все личные чаты, все группы — и каждый
+# из них ещё и с языковым вариантом (BotFather предлагает завести список
+# отдельно на русском). Если перезаписать только область по умолчанию,
+# старые команды могут остаться в русском варианте — и кнопка меню
+# покажет именно их. Поэтому список команд прописывается везде.
+COMMAND_SCOPES = (
+    {},  # область по умолчанию, без языка
+    {"language_code": "ru"},
+    {"scope": {"type": "all_private_chats"}},
+    {"scope": {"type": "all_private_chats"}, "language_code": "ru"},
+    {"scope": {"type": "all_group_chats"}},
+    {"scope": {"type": "all_group_chats"}, "language_code": "ru"},
+)
+
+
 def set_my_commands(token: str) -> None:
-    """Обновляет список команд бота (меню «/» в Telegram) на русский.
+    """Прописывает список команд бота во всех областях и языках.
 
     Переписывает устаревший список — старые команды (/categories, /digest,
-    /subscribe…) исчезают из меню. Вызывается при каждом старте бота;
-    сбой не критичен: бот работает и со старым списком.
+    /subscribe…) исчезают из меню, где бы они ни были заданы: в области
+    по умолчанию, в личных чатах, в группах или в русском языковом
+    варианте. Вызывается при каждом старте бота; сбой отдельной области
+    не критичен — бот работает и со старым списком.
     """
-    try:
-        tg(token, "setMyCommands", {"commands": BOT_COMMANDS})
-    except Exception as exc:
-        print(f"ВНИМАНИЕ: список команд не обновлён ({exc})")
+    done = 0
+    for extra in COMMAND_SCOPES:
+        payload = {"commands": BOT_COMMANDS, **extra}
+        try:
+            tg(token, "setMyCommands", payload)
+            done += 1
+        except Exception as exc:
+            where = extra or "области по умолчанию"
+            print(f"ВНИМАНИЕ: список команд не обновлён в {where} ({exc})")
+    if done:
+        print(f"Список команд обновлён в {done} из {len(COMMAND_SCOPES)} областей.")
 
 
 def btn(text: str, data: str) -> dict:

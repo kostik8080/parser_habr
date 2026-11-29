@@ -628,7 +628,37 @@ class BotCommandsTests(unittest.TestCase):
             bot.set_my_commands("T")
         finally:
             bot.tg = original
-        self.assertEqual(calls, [("setMyCommands", {"commands": bot.BOT_COMMANDS})])
+        # список команд уходит во все области и языки одинаковым содержимым
+        self.assertEqual(len(calls), len(bot.COMMAND_SCOPES))
+        for method, payload in calls:
+            self.assertEqual(method, "setMyCommands")
+            self.assertEqual(payload["commands"], bot.BOT_COMMANDS)
+        keys = {tuple(sorted(p)) for _, p in calls}
+        self.assertIn(("commands",), keys)  # область по умолчанию, без языка
+        self.assertIn(("commands", "language_code"), keys)  # русский вариант
+        scopes = [p["scope"]["type"] for _, p in calls if "scope" in p]
+        self.assertIn("all_private_chats", scopes)
+        self.assertIn("all_group_chats", scopes)
+
+    def test_set_my_commands_partial_failure(self):
+        # часть областей не записалась — остальные всё равно записываются
+        calls = []
+        original = bot.tg
+        attempts = {"n": 0}
+
+        def flaky(token, method, payload, timeout=None):
+            attempts["n"] += 1
+            if attempts["n"] % 2:  # каждый нечётный вызов падает
+                raise RuntimeError("offline")
+            calls.append((method, payload))
+            return {}
+
+        bot.tg = flaky
+        try:
+            bot.set_my_commands("T")  # не поднимает исключение
+        finally:
+            bot.tg = original
+        self.assertEqual(len(calls), len(bot.COMMAND_SCOPES) // 2)
 
     def test_set_my_commands_failure_is_not_fatal(self):
         # сбой сети при обновлении списка не должен ронять бота
